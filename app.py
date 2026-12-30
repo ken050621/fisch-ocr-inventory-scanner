@@ -21,6 +21,7 @@ except Exception:
         pass
 
 import customtkinter as ctk
+from PIL import Image
 import pyperclip
 
 from layout import (
@@ -28,6 +29,7 @@ from layout import (
     LayoutConfig,
     clear_calibration,
     default_layout_config,
+    get_app_dir,
     get_output_txt_path,
     load_layout_config,
     save_layout_config,
@@ -344,6 +346,34 @@ class PositionEditorOverlay(tk.Toplevel):
         self.on_save(cfg, self.sw, self.sh)
 
 
+def combine_screenshots_to_pdf(screenshots_dir: Path, pdf_name: str = "fisch_inventory.pdf") -> Tuple[Optional[Path], int]:
+    """Merge all numbered PNGs in screenshots_dir in order into a single multi-page PDF."""
+    png_paths = sorted(screenshots_dir.glob("*.png"))
+    if not png_paths:
+        return None, 0
+
+    pages = []
+    try:
+        for p in png_paths:
+            with Image.open(p) as im:
+                pages.append(im.convert("RGB"))
+        pdf_path = screenshots_dir / pdf_name
+        pages[0].save(
+            str(pdf_path),
+            "PDF",
+            resolution=100.0,
+            save_all=True,
+            append_images=pages[1:],
+        )
+        return pdf_path, len(pages)
+    finally:
+        for im in pages:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
 class FischScannerApp(ctk.CTk):
     """Main dark-mode GUI for scanning Roblox Fisch 'Sell Item' inventory."""
 
@@ -351,8 +381,8 @@ class FischScannerApp(ctk.CTk):
         super().__init__()
 
         self.title("Fisch Inventory Scanner")
-        self.geometry("470x595")
-        self.minsize(440, 550)
+        self.geometry("470x625")
+        self.minsize(440, 580)
         self.resizable(False, True)
 
         self._output_path: Path = get_output_txt_path()
@@ -360,6 +390,7 @@ class FischScannerApp(ctk.CTk):
         self._countdown_after_id: Optional[str] = None
         self._countdown_remaining: int = 0
         self._last_scan_was_screenshots: bool = False
+        self._last_scan_combine_pdf: bool = False
 
         self.scanner = FischScanner(
             on_status=self._threadsafe_status,
@@ -439,7 +470,20 @@ class FischScannerApp(ctk.CTk):
             checkbox_width=18,
             checkbox_height=18,
         )
-        self.screenshots_only_cb.pack(anchor="w", pady=(0, 10))
+        self.screenshots_only_cb.pack(anchor="w", pady=(0, 6))
+
+        # Combine screenshots into 1 PDF toggle
+        self.combine_pdf_var = ctk.BooleanVar(value=False)
+        self.combine_pdf_cb = ctk.CTkCheckBox(
+            container,
+            text="Combine screenshots into 1 PDF",
+            variable=self.combine_pdf_var,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color="#cbd5e1",
+            checkbox_width=18,
+            checkbox_height=18,
+        )
+        self.combine_pdf_cb.pack(anchor="w", pady=(0, 10))
 
         # Primary action buttons (3x2 grid)
         btn_grid = ctk.CTkFrame(container, fg_color="transparent")
@@ -595,6 +639,7 @@ class FischScannerApp(ctk.CTk):
         if self.scanner.is_running or self._countdown_after_id is not None:
             return
         self._last_scan_was_screenshots = bool(self.screenshots_only_var.get())
+        self._last_scan_combine_pdf = bool(self.combine_pdf_var.get())
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.cleanup_btn.configure(state="disabled")
@@ -603,6 +648,7 @@ class FischScannerApp(ctk.CTk):
         self.done_btn.configure(state="disabled")
         self.edit_pos_btn.configure(state="disabled")
         self.screenshots_only_cb.configure(state="disabled")
+        self.combine_pdf_cb.configure(state="disabled")
         self.progress_bar.set(0.0)
         self.items_label.configure(
             text="Screenshots saved: 0" if self._last_scan_was_screenshots else "Items found: 0"
@@ -642,6 +688,7 @@ class FischScannerApp(ctk.CTk):
             self.done_btn.configure(state="normal")
             self.edit_pos_btn.configure(state="normal")
             self.screenshots_only_cb.configure(state="normal")
+            self.combine_pdf_cb.configure(state="normal")
             self.status_label.configure(text="Countdown cancelled.")
             return
         if self.scanner.is_running:
@@ -690,28 +737,52 @@ class FischScannerApp(ctk.CTk):
             self.done_btn.configure(state="normal")
             self.edit_pos_btn.configure(state="normal")
             self.screenshots_only_cb.configure(state="normal")
+            self.combine_pdf_cb.configure(state="normal")
 
             if self._last_scan_was_screenshots:
                 self.items_label.configure(text=f"Screenshots saved: {total_items}")
+                screenshots_dir = Path(formatted_text) if formatted_text else (get_app_dir() / "screenshots")
+                pdf_note = ""
+                preview_msg = f"Saved {total_items} grid PNG frames (OCR skipped) to:\n{screenshots_dir}"
+
+                if self._last_scan_combine_pdf and total_items > 0:
+                    try:
+                        pdf_path, page_count = combine_screenshots_to_pdf(screenshots_dir)
+                        if pdf_path is not None:
+                            pdf_note = f" & merged {page_count} pages into {pdf_path.name}"
+                            preview_msg += f"\n\nCombined PDF ({page_count} pages):\n{pdf_path}"
+                    except Exception as pdf_exc:
+                        pdf_note = f" (PDF merge failed: {pdf_exc})"
+                        preview_msg += f"\n\nPDF merge error: {pdf_exc}"
+
                 self.preview_box.configure(state="normal")
                 self.preview_box.delete("1.0", "end")
-                self.preview_box.insert(
-                    "1.0",
-                    f"Saved {total_items} grid PNG frames (OCR skipped) to:\n{formatted_text}",
-                )
+                self.preview_box.insert("1.0", preview_msg)
                 self.preview_box.configure(state="disabled")
                 if was_cancelled:
                     self.status_label.configure(
-                        text=f"{error_msg or 'Stopped.'} Saved {total_items} screenshots to screenshots/."
+                        text=f"{error_msg or 'Stopped.'} Saved {total_items} screenshots{pdf_note}."
                     )
                 elif error_msg:
                     self.status_label.configure(text=error_msg)
                 else:
                     self.progress_bar.set(1.0)
                     self.status_label.configure(
-                        text=f"Done! Saved {total_items} screenshots to screenshots/ (OCR skipped)."
+                        text=f"Done! Saved {total_items} screenshots{pdf_note}."
                     )
                 return
+
+            # If Combine PDF was checked alongside normal OCR scan, merge any PNGs present in screenshots/
+            pdf_suffix = ""
+            if self._last_scan_combine_pdf:
+                screenshots_dir = get_app_dir() / "screenshots"
+                if screenshots_dir.exists():
+                    try:
+                        pdf_path, page_count = combine_screenshots_to_pdf(screenshots_dir)
+                        if pdf_path is not None:
+                            pdf_suffix = f" | PDF: {pdf_path.name} ({page_count}p)"
+                    except Exception:
+                        pass
 
             final_text = formatted_text
             final_count = total_items
@@ -750,7 +821,7 @@ class FischScannerApp(ctk.CTk):
                 self.progress_bar.set(1.0)
                 if final_count > 0:
                     self.status_label.configure(
-                        text=f"Scan complete! {final_count} items{cleanup_note}. Click Done to save & copy."
+                        text=f"Scan complete! {final_count} items{cleanup_note}{pdf_suffix}. Click Done to save & copy."
                     )
                 else:
                     self.status_label.configure(
